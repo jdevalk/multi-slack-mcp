@@ -22,6 +22,7 @@ from __future__ import annotations
 import json
 import logging
 import sys
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from logging.handlers import RotatingFileHandler
 from threading import Lock
 from typing import Any
@@ -439,6 +440,286 @@ def slack_list_channel_members(
         return {"ok": True, "members": members}
 
     return _wrap_call(workspace, call)
+
+
+@mcp.tool()
+def slack_recent(
+    days: float | None = None,
+    since: float | None = None,
+    limit: int = 20,
+    max_channels: int = 100,
+    workspace: str | None = None,
+) -> dict:
+    """Recent messages across your channels, newest first.
+
+    Uses conversations.list + conversations.history instead of
+    search.messages, so it has no 2-day rolling window and works
+    for any date.  Pass `days` (e.g. 1 for "today") or omit both
+    for the last 7 days.  Returns a flat, time-sorted list with
+    sender and channel context — ideal for "what's new?".
+    """
+
+    def call(c: WebClient, key: str):
+        import time as _time
+
+        if since is not None:
+            since_ts = float(since)
+        elif days is not None:
+            since_ts = _time.time() - days * 86400
+        else:
+            since_ts = _time.time() - 7 * 86400
+        since_str = str(int(since_ts))
+
+        # 1. Collect channels the user is in.
+        channels: list[dict] = []
+        cursor: str | None = None
+        for _ in range(50):
+            resp = c.conversations_list(
+                exclude_archived=True,
+                limit=200,
+                types="public_channel,private_channel",
+                cursor=cursor,
+            )
+            channels.extend(resp.get("channels", []))
+            cursor = (resp.get("response_metadata") or {}).get("next_cursor")
+            if not cursor:
+                break
+
+        # Keep only channels that are members and skip DMs/bots for bulk scans.
+        channels = [
+            ch for ch in channels
+            if ch.get("is_member") and not ch.get("is_im")
+        ][:max_channels]
+
+        # 2. Fetch recent history from each channel concurrently.
+        all_msgs: list[dict] = []
+
+        def _fetch_history(ch: dict) -> list[dict]:
+            try:
+                resp = c.conversations_history(
+                    channel=ch["id"],
+                    oldest=since_str,
+                    limit=limit,
+                    inclusive=False,
+                )
+            except SlackApiError:
+                return []
+            msgs = resp.get("messages", [])
+            ch_name = ch.get("name", ch["id"])
+            ch_id = ch["id"]
+            for m in msgs:
+                m.setdefault("_channel_name", ch_name)
+                m.setdefault("_channel_id", ch_id)
+            return msgs
+
+        with ThreadPoolExecutor(max_workers=10) as pool:
+            futures = {pool.submit(_fetch_history, ch): ch for ch in channels}
+            for f in as_completed(futures):
+                all_msgs.extend(f.result())
+
+        # 3. Sort newest-first and trim.
+        all_msgs.sort(key=lambda m: m.get("ts", "0"), reverse=True)
+
+        # Resolve user IDs to names in a single batch.
+        user_ids = {m.get("user") for m in all_msgs if m.get("user")}
+        user_ids.discard(None)
+        user_names: dict[str, str] = {}
+        if user_ids:
+            try:
+                resp = c.users_list(limit=200, cursor="")
+                for _ in range(10):
+                    for u in resp.get("members", []):
+                        if u.get("id") in user_ids:
+                            user_names[u["id"]] = (
+                                u.get("profile", {}).get("display_name")
+                                or u.get("real_name")
+                                or u.get("name", u["id"])
+                            )
+                    cursor = (resp.get("response_metadata") or {}).get("next_cursor")
+                    if not cursor:
+                        break
+                    resp = c.users_list(limit=200, cursor=cursor)
+            except SlackApiError:
+                pass
+
+        # Build a clean, human-readable digest.
+        items = []
+        for m in all_msgs:
+            ts = float(m.get("ts", 0))
+            items.append({
+                "ts": ts,
+                "time": m.get("ts", ""),
+                "user_id": m.get("user"),
+                "user": user_names.get(m.get("user"), m.get("user", "?")),
+                "channel": m.get("_channel_name", "?"),
+                "text": m.get("text", ""),
+                "type": m.get("type", "message"),
+                "thread_ts": m.get("thread_ts"),
+            })
+
+        return {
+            "ok": True,
+            "workspace": key,
+            "since": since_str,
+            "channels_scanned": len(channels),
+            "total_messages": len(items),
+            "messages": items,
+        }
+
+    return _wrap_call(workspace, call)
+
+
+@mcp.tool()
+def slack_activity(
+    days: float | None = None,
+    since: float | None = None,
+    limit: int = 15,
+    max_channels: int = 40,
+) -> dict:
+    """Cross-workspace activity digest, newest first.
+
+    Scans every configured workspace for recent messages and
+    merges the results into a single time-sorted stream.  Ideal
+    for "what's new on all my Slacks?" without calling each
+    workspace separately.  Pass `days` (e.g. 1 for "today") or
+    omit both for the last 7 days.
+    """
+    import time as _time
+
+    with _CONFIG_LOCK:
+        _refresh_config()
+        ws_keys = list(CONFIG["workspaces"].keys())
+    if not ws_keys:
+        return {"error": "no_workspace", "message": "No workspaces configured."}
+
+    if since is not None:
+        since_ts = float(since)
+    elif days is not None:
+        since_ts = _time.time() - days * 86400
+    else:
+        since_ts = _time.time() - 7 * 86400
+    since_str = str(int(since_ts))
+
+    def _scan_ws(ws_key: str) -> dict:
+        """Scan one workspace; returns per-workspace summary."""
+        try:
+            with _CONFIG_LOCK:
+                client = _client_for(ws_key)
+            team_name = CONFIG["workspaces"][ws_key].get("team_name", ws_key)
+
+            # 1. Collect channels.
+            channels: list[dict] = []
+            cursor: str | None = None
+            for _ in range(30):
+                resp = client.conversations_list(
+                    exclude_archived=True,
+                    limit=200,
+                    types="public_channel,private_channel",
+                    cursor=cursor,
+                )
+                channels.extend(resp.get("channels", []))
+                cursor = (resp.get("response_metadata") or {}).get("next_cursor")
+                if not cursor:
+                    break
+
+            channels = [
+                ch for ch in channels
+                if ch.get("is_member") and not ch.get("is_im")
+            ][:max_channels]
+
+            # 2. Fetch history concurrently.
+            ws_msgs: list[dict] = []
+
+            def _fetch(ch: dict) -> list[dict]:
+                try:
+                    resp = client.conversations_history(
+                        channel=ch["id"],
+                        oldest=since_str,
+                        limit=limit,
+                        inclusive=False,
+                    )
+                except SlackApiError:
+                    return []
+                msgs = resp.get("messages", [])
+                ch_name = ch.get("name", ch["id"])
+                for m in msgs:
+                    m.setdefault("_channel_name", ch_name)
+                return msgs
+
+            with ThreadPoolExecutor(max_workers=10) as pool:
+                futures = {pool.submit(_fetch, ch): ch for ch in channels}
+                for f in as_completed(futures):
+                    ws_msgs.extend(f.result())
+
+            ws_msgs.sort(key=lambda m: m.get("ts", "0"), reverse=True)
+
+            # 3. Resolve user names.
+            user_ids = {m.get("user") for m in ws_msgs if m.get("user")}
+            user_ids.discard(None)
+            user_names: dict[str, str] = {}
+            if user_ids:
+                try:
+                    resp = client.users_list(limit=200, cursor="")
+                    for _ in range(10):
+                        for u in resp.get("members", []):
+                            if u.get("id") in user_ids:
+                                user_names[u["id"]] = (
+                                    u.get("profile", {}).get("display_name")
+                                    or u.get("real_name")
+                                    or u.get("name", u["id"])
+                                )
+                        cursor = (resp.get("response_metadata") or {}).get("next_cursor")
+                        if not cursor:
+                            break
+                        resp = client.users_list(limit=200, cursor=cursor)
+                except SlackApiError:
+                    pass
+
+            items = []
+            for m in ws_msgs:
+                items.append({
+                    "ts": float(m.get("ts", 0)),
+                    "workspace": ws_key,
+                    "team": team_name,
+                    "user": user_names.get(m.get("user"), m.get("user", "?")),
+                    "channel": m.get("_channel_name", "?"),
+                    "text": (m.get("text") or "")[:300],
+                    "type": m.get("type", "message"),
+                })
+
+            return {
+                "workspace": ws_key,
+                "team": team_name,
+                "count": len(items),
+                "channels_scanned": len(channels),
+                "items": items,
+            }
+        except Exception as e:  # noqa: BLE001
+            return {"workspace": ws_key, "team": ws_key, "error": str(e)}
+
+    # Scan all workspaces concurrently.
+    per_ws: list[dict] = []
+    all_items: list[dict] = []
+    with ThreadPoolExecutor(max_workers=len(ws_keys)) as pool:
+        futures = {pool.submit(_scan_ws, k): k for k in ws_keys}
+        for f in as_completed(futures):
+            r = f.result()
+            per_ws.append(r)
+            if "items" in r:
+                all_items.extend(r.pop("items"))
+
+    # Sort by team name for readability.
+    per_ws.sort(key=lambda x: x.get("team", ""))
+    all_items.sort(key=lambda m: m.get("ts", 0), reverse=True)
+
+    return {
+        "ok": True,
+        "since": since_str,
+        "workspaces_scanned": len(ws_keys),
+        "total_messages": len(all_items),
+        "per_workspace": per_ws,
+        "messages": all_items,
+    }
 
 
 # ---------- Entrypoint -----------------------------------------------------
